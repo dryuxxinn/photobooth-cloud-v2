@@ -9,6 +9,7 @@ Dryu Photobooth — Local Mini PC Hardware & Upload Queue Agent (Port 8001)
 import base64
 import importlib.util
 import os
+import sys
 import tempfile
 import urllib.request
 from pathlib import Path
@@ -18,11 +19,15 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-from backend.app.services.camera import (
+_AGENT_DIR = str(Path(__file__).resolve().parent)
+if _AGENT_DIR not in sys.path:
+    sys.path.insert(0, _AGENT_DIR)
+
+from drivers.camera import (
     configure_camera_service,
     get_camera_service,
 )
-from backend.app.services.printer import get_printer_service
+from drivers.printer import get_printer_service
 
 # Load upload_queue.py relative to this file so uvicorn works cleanly from repo root
 _queue_spec = importlib.util.spec_from_file_location(
