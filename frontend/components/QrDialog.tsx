@@ -20,6 +20,7 @@ interface QrDialogProps {
   imageUrl: string;
   gifUrl?: string;
   sessionId: string;
+  galleryAccessToken?: string | null;
   onDownloadOrShare: () => Promise<void>;
 }
 
@@ -29,6 +30,7 @@ export function QrDialog({
   imageUrl,
   gifUrl,
   sessionId,
+  galleryAccessToken,
   onDownloadOrShare,
 }: QrDialogProps) {
   const [customHost, setCustomHost] = useState("");
@@ -43,15 +45,19 @@ export function QrDialog({
     }
   }, [isOpen]);
 
+  const tokenSuffix = galleryAccessToken
+    ? `?t=${encodeURIComponent(galleryAccessToken)}`
+    : "";
+
   const galleryShareUrl = useMemo(() => {
     if (publicBaseUrl.trim()) {
-      return `${publicBaseUrl.trim().replace(/\/$/, "")}/share/${sessionId}`;
+      return `${publicBaseUrl.trim().replace(/\/$/, "")}/share/${sessionId}${tokenSuffix}`;
     }
     if (typeof window !== "undefined") {
-      return `${window.location.origin}/share/${sessionId}`;
+      return `${window.location.origin}/share/${sessionId}${tokenSuffix}`;
     }
-    return `http://localhost:3000/share/${sessionId}`;
-  }, [publicBaseUrl, sessionId]);
+    return `http://localhost:3000/share/${sessionId}${tokenSuffix}`;
+  }, [publicBaseUrl, sessionId, tokenSuffix]);
 
   const rawTargetUrl = useMemo(() => {
     if (qrMode === "gallery") return galleryShareUrl;
@@ -204,7 +210,7 @@ export function QrDialog({
             Bagikan / Simpan File
           </Button>
           <Link
-            href={`/share/${sessionId}`}
+            href={`/share/${sessionId}${tokenSuffix}`}
             target="_blank"
             className="min-h-[54px] px-4 py-2.5 rounded-full bg-sweet-secondary hover:bg-[#CBBFF5] text-sweet-text font-heading font-extrabold text-sm inline-flex items-center justify-center gap-1.5 border-2 border-white shadow-xs transition-all"
           >

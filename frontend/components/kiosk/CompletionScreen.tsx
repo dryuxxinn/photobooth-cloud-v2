@@ -171,6 +171,7 @@ export function CompletionScreen({
           imageUrl={finalImageUrl}
           gifUrl={gifImageUrl}
           sessionId={completedSession.session_id}
+          galleryAccessToken={completedSession.gallery_access_token}
           onDownloadOrShare={handleDownload}
         />
       )}

@@ -32,6 +32,7 @@ import { PricingManager } from "./PricingManager";
 import { HardwareManager } from "./HardwareManager";
 import { FilterStudio } from "./FilterStudio";
 import { FinanceReport } from "./FinanceReport";
+import { StorageManager } from "./StorageManager";
 import { Button } from "@/components/ui/Button";
 import { Card } from "@/components/ui/Card";
 import { StatusBadge } from "@/components/ui/StatusBadge";
@@ -52,6 +53,7 @@ type AdminSection =
   | "sessions"
   | "pricing"
   | "finance"
+  | "storage"
   | "filters"
   | "templates"
   | "hardware";
@@ -87,6 +89,10 @@ export function Dashboard() {
     }
     setCurrentUser(user);
     setAuthChecked(true);
+    photoboothApi.getAuthMe().catch(() => {
+      clearStoredAuth();
+      router.push("/admin/login");
+    });
   }, [router]);
 
   const isAdmin = currentUser?.role === "admin";
@@ -95,12 +101,21 @@ export function Dashboard() {
     setOperatorConfig(loadOperatorConfig());
   }, []);
 
-  // Force navigate away from pricing/finance tab if employee role
+  useEffect(() => {
+    if (typeof window !== "undefined") {
+      const tab = new URLSearchParams(window.location.search).get("tab");
+      if (tab === "storage") {
+        setActiveNav("storage");
+      }
+    }
+  }, []);
+
+  // Force navigate away from pricing/finance/storage tab if employee role
   useEffect(() => {
     if (
       authChecked &&
       !isAdmin &&
-      (activeNav === "pricing" || activeNav === "finance")
+      (activeNav === "pricing" || activeNav === "finance" || activeNav === "storage")
     ) {
       setActiveNav("dashboard");
     }
@@ -202,6 +217,12 @@ export function Dashboard() {
     {
       id: "finance",
       label: "Laporan & Margin",
+      icon: <SparkleIcon className="size-4" />,
+      adminOnly: true,
+    },
+    {
+      id: "storage",
+      label: "Google Drive Storage",
       icon: <SparkleIcon className="size-4" />,
       adminOnly: true,
     },
@@ -472,6 +493,8 @@ export function Dashboard() {
               currentSessionPrice={operatorConfig.sessionPriceIdr ?? 35000}
             />
           )}
+
+          {isAdmin && activeNav === "storage" && <StorageManager />}
 
           {activeNav === "filters" && (
             <FilterStudio readOnly={!isAdmin} />

@@ -6,7 +6,7 @@ import Link from "next/link";
 import { QRCodeSVG } from "qrcode.react";
 import { SessionDetail } from "@/types/photobooth";
 import { loadOperatorConfig } from "@/lib/config";
-import { photoboothApi, resolveStorageUrl } from "@/services/api";
+import { isServerlessMode, photoboothApi, resolveStorageUrl } from "@/services/api";
 import { printImageDirect } from "@/lib/webPrint";
 import { Button } from "@/components/ui/Button";
 import { Card } from "@/components/ui/Card";
@@ -32,19 +32,44 @@ export default function ShareSessionPage() {
   const [error, setError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [publicBaseUrl, setPublicBaseUrl] = useState("");
+  const [galleryToken, setGalleryToken] = useState("");
 
   useEffect(() => {
     const cfg = loadOperatorConfig();
     if (cfg.publicShareBaseUrl) {
       setPublicBaseUrl(cfg.publicShareBaseUrl);
     }
+    if (typeof window !== "undefined") {
+      const t = new URLSearchParams(window.location.search).get("t") || "";
+      setGalleryToken(t);
+    }
   }, []);
 
   useEffect(() => {
     if (!sessionId) return;
     setLoading(true);
-    photoboothApi
-      .getSessionById(sessionId)
+    const loadGallery = async () => {
+      if (isServerlessMode()) {
+        const token =
+          typeof window !== "undefined"
+            ? new URLSearchParams(window.location.search).get("t") || ""
+            : "";
+        const q = token ? `?t=${encodeURIComponent(token)}` : "";
+        const res = await fetch(
+          `/api/gallery/${encodeURIComponent(sessionId)}${q}`
+        );
+        const body = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(
+            body.detail || "Akses galeri ditolak atau sesi tidak ditemukan."
+          );
+        }
+        return body as SessionDetail;
+      }
+      return photoboothApi.getSessionById(sessionId);
+    };
+
+    loadGallery()
       .then((data) => {
         setSession(data);
         setError(null);
@@ -61,14 +86,17 @@ export default function ShareSessionPage() {
   const gifUrl = resolveStorageUrl(session?.gif_url);
 
   const sharePageUrl = useMemo(() => {
+    const tokenQuery = galleryToken
+      ? `?t=${encodeURIComponent(galleryToken)}`
+      : "";
     if (publicBaseUrl.trim()) {
-      return `${publicBaseUrl.trim().replace(/\/$/, "")}/share/${sessionId}`;
+      return `${publicBaseUrl.trim().replace(/\/$/, "")}/share/${sessionId}${tokenQuery}`;
     }
     if (typeof window !== "undefined") {
-      return `${window.location.origin}/share/${sessionId}`;
+      return `${window.location.origin}/share/${sessionId}${tokenQuery}`;
     }
-    return `http://localhost:3000/share/${sessionId}`;
-  }, [publicBaseUrl, sessionId]);
+    return `http://localhost:3000/share/${sessionId}${tokenQuery}`;
+  }, [publicBaseUrl, sessionId, galleryToken]);
 
   const showToast = (msg: string) => {
     setToast(msg);

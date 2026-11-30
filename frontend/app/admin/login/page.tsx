@@ -94,14 +94,14 @@ export default function AdminLoginPage() {
                 htmlFor="login-username"
                 className="font-heading font-bold text-xs text-sweet-text block mb-1"
               >
-                Username:
+                Email Supabase Auth / Username:
               </label>
               <input
                 id="login-username"
                 type="text"
                 autoComplete="username"
                 required
-                placeholder="admin atau user"
+                placeholder="admin@sweetstudio.local atau admin"
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
                 className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-sweet-bg border border-sweet-border text-xs font-heading font-bold text-sweet-text placeholder:text-sweet-muted"

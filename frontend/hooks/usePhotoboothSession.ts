@@ -23,8 +23,19 @@ import {
   DEFAULT_TEMPLATES,
   getFilterCss,
 } from "@/lib/defaults";
-import { getWsUrl, photoboothApi, resolveStorageUrl } from "@/services/api";
-import { printImageDirect } from "@/lib/webPrint";
+import {
+  getWsUrl,
+  isServerlessMode,
+  photoboothApi,
+  resolveStorageUrl,
+} from "@/services/api";
+import { subscribeBoothRealtime } from "@/modules/session/realtime";
+import { composeSessionStripDataUrl } from "@/modules/imaging/composer";
+import {
+  captureAdaptivePhoto,
+  printAdaptiveImage,
+} from "@/modules/hardware/public";
+import { tryDirectGoogleDriveUpload } from "@/modules/storage/browserUpload";
 import { useWebcam } from "@/hooks/useWebcam";
 import {
   playCountdownBeep,
@@ -270,12 +281,34 @@ export function usePhotoboothSession() {
           let capturedSuccessfully = false;
           try {
             setIsBusy(true);
-            // Capture pure raw RGB frame; color filter & AR stickers are applied non-destructively by the backend
-            const webcamImageData = webcam.captureFrameDataUrl();
-            await photoboothApi.capturePhoto(
-              activeSession.session_id,
-              webcamImageData
-            );
+            // Adaptive hardware capture: Webcam/HDMI Capture Card OR optional Local Hardware Agent (DSLR/Sony Wi-Fi)
+            const webcamImageData = isServerlessMode()
+              ? await captureAdaptivePhoto(
+                  webcam.cameraSource,
+                  webcam.captureFrameDataUrl
+                )
+              : webcam.captureFrameDataUrl();
+
+            // Auto-switch to Google Drive Resumable Upload if connected; otherwise fallback to Supabase Storage
+            let uploadedToDrive = false;
+            if (isServerlessMode() && webcamImageData) {
+              const driveAttempt = await tryDirectGoogleDriveUpload({
+                sessionId: activeSession.session_id,
+                filename: `${activeSession.session_id}_${currentPose}.jpg`,
+                dataUrl: webcamImageData,
+                photoType: "original",
+                photoIndex: currentPose,
+                photoId: `${activeSession.session_id}_photo_${currentPose}`,
+              }).catch(() => ({ uploadedToDrive: false as const }));
+              uploadedToDrive = driveAttempt.uploadedToDrive;
+            }
+
+            if (!uploadedToDrive) {
+              await photoboothApi.capturePhoto(
+                activeSession.session_id,
+                webcamImageData
+              );
+            }
             const updated = await photoboothApi.getCurrentSession();
             setCountdown(null);
             if (updated.session) {
@@ -408,8 +441,27 @@ export function usePhotoboothSession() {
     refreshSystemStatus();
   }, [refreshSystemStatus]);
 
-  // WebSocket live connection
+  // Live sync: Supabase Realtime in Serverless mode, WebSocket in Legacy mode
   useEffect(() => {
+    if (isServerlessMode()) {
+      const unsubscribe = subscribeBoothRealtime({
+        onConnectionChange: (connected) => setWsConnected(connected),
+        onOperatorConfigUpdated: (remoteCfg) => {
+          const merged: BoothOperatorConfig = {
+            ...loadOperatorConfig(),
+            ...remoteCfg,
+          };
+          saveOperatorConfig(merged);
+          setOperatorConfig(merged);
+        },
+        onSessionStateChange: (nextState) => {
+          if (sequenceRunningRef.current || customizingRef.current) return;
+          setState(nextState);
+        },
+      });
+      return unsubscribe;
+    }
+
     let ws: WebSocket | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -606,6 +658,47 @@ export function usePhotoboothSession() {
       setIsBusy(true);
       setErrorBanner(null);
       try {
+        let processedDataUrl: string | undefined;
+        if (isServerlessMode()) {
+          const orderedPhotos =
+            selectedPhotoIds.length > 0
+              ? selectedPhotoIds
+                  .map((pid) =>
+                    session.photos.find((p) => p.id === pid || p.photo_id === pid)
+                  )
+                  .filter(Boolean)
+              : session.photos;
+          const urls = orderedPhotos
+            .map((p) => resolveStorageUrl(p?.original_url))
+            .filter(Boolean);
+          if (urls.length > 0) {
+            const tplObj = templates.find((t) => t.id === selectedTemplate.id);
+            processedDataUrl = await composeSessionStripDataUrl({
+              photoUrls: urls,
+              templateId: selectedTemplate.id,
+              frameColor: selectedFrameColor,
+              filterName: session.filter_name || selectedFilter || "original",
+              stickerId: session.sticker_id || "sweet_bows",
+              arPresetId: session.ar_preset_id || null,
+              customText: session.customer_name || undefined,
+              customOverlayUrl: tplObj?.custom_overlay_url || null,
+            });
+            if (processedDataUrl) {
+              const driveFinal = await tryDirectGoogleDriveUpload({
+                sessionId: session.session_id,
+                filename: `strip_${session.session_id}_${Date.now()}.jpg`,
+                dataUrl: processedDataUrl,
+                photoType: "final",
+                photoIndex: 99,
+                photoId: `${session.session_id}_final`,
+              }).catch(() => ({ uploadedToDrive: false as const }));
+              if (driveFinal.uploadedToDrive) {
+                processedDataUrl = undefined;
+              }
+            }
+          }
+        }
+
         const updated = await photoboothApi.processSession({
           session_id: session.session_id,
           template_id: selectedTemplate.id,
@@ -614,6 +707,7 @@ export function usePhotoboothSession() {
           ar_preset_id: session.ar_preset_id || undefined,
           custom_text: session.customer_name || undefined,
           selected_photo_ids: selectedPhotoIds,
+          processed_image_data: processedDataUrl,
         });
         setSession(updated);
         setState(updated.status);
@@ -658,16 +752,68 @@ export function usePhotoboothSession() {
           setSelectedFrameColor(opts.frameColor);
         }
 
+        const targetTemplateId =
+          opts.templateId ?? session.template_id ?? selectedTemplate.id;
+        const targetFrameColor =
+          opts.frameColor ?? session.frame_color ?? "pink";
+        const targetFilter = opts.filterName ?? session.filter_name ?? "original";
+        const targetSticker =
+          opts.stickerId ?? session.sticker_id ?? "sweet_bows";
+        const targetAr = opts.arPresetId ?? session.ar_preset_id ?? undefined;
+        const targetSelectedIds =
+          opts.selectedPhotoIds ?? session.selected_photo_ids ?? undefined;
+
+        let processedDataUrl: string | undefined;
+        if (isServerlessMode()) {
+          const orderedPhotos =
+            targetSelectedIds && targetSelectedIds.length > 0
+              ? targetSelectedIds
+                  .map((pid) =>
+                    session.photos.find((p) => p.id === pid || p.photo_id === pid)
+                  )
+                  .filter(Boolean)
+              : session.photos;
+          const urls = orderedPhotos
+            .map((p) => resolveStorageUrl(p?.original_url))
+            .filter(Boolean);
+          if (urls.length > 0) {
+            const tplObj = templates.find((t) => t.id === targetTemplateId);
+            processedDataUrl = await composeSessionStripDataUrl({
+              photoUrls: urls,
+              templateId: targetTemplateId,
+              frameColor: targetFrameColor,
+              filterName: targetFilter,
+              stickerId: targetSticker,
+              arPresetId: targetAr || null,
+              customText: opts.customText || session.customer_name || undefined,
+              customOverlayUrl: tplObj?.custom_overlay_url || null,
+            });
+            if (processedDataUrl) {
+              const driveFinal = await tryDirectGoogleDriveUpload({
+                sessionId: session.session_id,
+                filename: `strip_${session.session_id}_${Date.now()}.jpg`,
+                dataUrl: processedDataUrl,
+                photoType: "final",
+                photoIndex: 99,
+                photoId: `${session.session_id}_final`,
+              }).catch(() => ({ uploadedToDrive: false as const }));
+              if (driveFinal.uploadedToDrive) {
+                processedDataUrl = undefined;
+              }
+            }
+          }
+        }
+
         const updated = await photoboothApi.processSession({
           session_id: session.session_id,
-          filter_name: opts.filterName ?? session.filter_name ?? "original",
-          frame_color: opts.frameColor ?? session.frame_color ?? "pink",
-          template_id: opts.templateId ?? session.template_id ?? undefined,
-          sticker_id: opts.stickerId ?? session.sticker_id ?? "sweet_bows",
-          ar_preset_id: opts.arPresetId ?? session.ar_preset_id ?? undefined,
+          filter_name: targetFilter,
+          frame_color: targetFrameColor,
+          template_id: targetTemplateId,
+          sticker_id: targetSticker,
+          ar_preset_id: targetAr,
           custom_text: opts.customText,
-          selected_photo_ids:
-            opts.selectedPhotoIds ?? session.selected_photo_ids ?? undefined,
+          selected_photo_ids: targetSelectedIds,
+          processed_image_data: processedDataUrl,
         });
         setSession(updated);
         setState(updated.status);
@@ -706,12 +852,13 @@ export function usePhotoboothSession() {
         const snapshot = { ...session };
         const stripUrl = resolveStorageUrl(session.processed_image_url);
 
-        // 1. Direct Web Printing via Browser (Skenario 1: Silent print di Kiosk atau dialog print browser)
+        // 1. Adaptive Print: Local Hardware Agent (CUPS) if online, else Direct Silent Web Print
         if (stripUrl) {
-          printImageDirect(stripUrl, {
+          printAdaptiveImage(
+            stripUrl,
             copies,
-            title: `Photobooth - ${session.session_id}`,
-          }).catch(() => null);
+            `Photobooth - ${session.session_id}`
+          ).catch(() => null);
         }
 
         // 2. Notifikasi printer backend atau complete session

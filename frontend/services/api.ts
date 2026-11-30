@@ -18,19 +18,34 @@ import {
   StickerOption,
   TemplateOption,
 } from "@/types/photobooth";
+import {
+  configureAgentCamera,
+  getUnifiedCameraStatus,
+  getUnifiedPrinterStatus,
+} from "@/modules/hardware/public";
+
+/**
+ * Runtime mode detection:
+ * - Default ("serverless"): calls same-origin Next.js Modular Monolith API routes (/api/*) backed by Supabase.
+ * - Legacy ("legacy"): calls external FastAPI backend if NEXT_PUBLIC_RUNTIME_MODE=legacy.
+ */
+export function isServerlessMode(): boolean {
+  return (process.env.NEXT_PUBLIC_RUNTIME_MODE || "serverless") !== "legacy";
+}
 
 export function getApiBaseUrl(): string {
+  if (isServerlessMode()) {
+    return "/api";
+  }
   const envUrl = process.env.NEXT_PUBLIC_API_URL;
   if (envUrl && !envUrl.includes("localhost")) {
     return envUrl.replace(/\/$/, "");
   }
   if (typeof window !== "undefined") {
     const host = window.location.hostname || "localhost";
-    // If accessed on "booth.<domain>", route API calls to "api-booth.<domain>"
     if (host.startsWith("booth.")) {
       return `${window.location.protocol}//api-${host}`;
     }
-    // If accessed over HTTPS without custom API URL, use same-origin (Next.js rewrites proxy to backend)
     if (window.location.protocol === "https:") {
       return window.location.origin;
     }
@@ -47,7 +62,7 @@ export function getWsUrl(): string {
       const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
       return `${proto}//api-${host}/ws/session`;
     }
-    if (!base || base === window.location.origin) {
+    if (!base || base === window.location.origin || base === "/api") {
       const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
       return `${proto}//${window.location.host}/ws/session`;
     }
@@ -60,14 +75,19 @@ export function resolveStorageUrl(
   cacheBust?: string | number
 ): string {
   if (!relativePath) return "";
-  const suffix = cacheBust ? `?v=${encodeURIComponent(String(cacheBust))}` : "";
+  const suffix = cacheBust ? `${relativePath.includes("?") ? "&" : "?"}v=${encodeURIComponent(String(cacheBust))}` : "";
   if (
     relativePath.startsWith("http://") ||
-    relativePath.startsWith("https://")
+    relativePath.startsWith("https://") ||
+    relativePath.startsWith("data:") ||
+    relativePath.startsWith("blob:")
   ) {
     return `${relativePath}${suffix}`;
   }
   const clean = relativePath.startsWith("/") ? relativePath : `/${relativePath}`;
+  if (isServerlessMode()) {
+    return `${clean}${suffix}`;
+  }
   return `${getApiBaseUrl()}${clean}${suffix}`;
 }
 
@@ -99,21 +119,37 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
     } catch {
       // ignore JSON parse error
     }
-    throw new Error(errMsg);
+    const err = new Error(errMsg) as Error & { status?: number };
+    err.status = res.status;
+    throw err;
   }
   return res.json();
 }
 
 export const photoboothApi = {
   getHealth: () => request<HealthStatus>("/health"),
-  getCameraStatus: () => request<CameraStatus>("/camera/status"),
-  getPrinterStatus: () => request<PrinterStatus>("/printer/status"),
+
+  getCameraStatus: (): Promise<CameraStatus> => {
+    if (isServerlessMode() && typeof window !== "undefined") {
+      return getUnifiedCameraStatus();
+    }
+    return request<CameraStatus>("/camera/status");
+  },
+
+  getPrinterStatus: (): Promise<PrinterStatus> => {
+    if (isServerlessMode() && typeof window !== "undefined") {
+      return getUnifiedPrinterStatus();
+    }
+    return request<PrinterStatus>("/printer/status");
+  },
+
   getOperatorConfig: () => request<Partial<BoothOperatorConfig>>("/session/config"),
   saveOperatorConfig: (config: Partial<BoothOperatorConfig>) =>
     request<Partial<BoothOperatorConfig>>("/session/config", {
       method: "POST",
       body: JSON.stringify(config),
     }),
+
   getTemplatesData: () =>
     request<{
       templates: TemplateOption[];
@@ -154,7 +190,7 @@ export const photoboothApi = {
       category ? `/ar/assets?category=${encodeURIComponent(category)}` : "/ar/assets"
     ),
 
-  previewAr: (payload: {
+  previewAr: async (payload: {
     photo_id?: string;
     session_id?: string;
     image_path?: string;
@@ -163,13 +199,23 @@ export const photoboothApi = {
     filter_name?: string;
     seed?: number;
     inherit_color_grading?: boolean;
-  }) =>
-    request<ARRenderResponse>("/ar/preview", {
+  }): Promise<ARRenderResponse> => {
+    if (isServerlessMode()) {
+      return {
+        success: true,
+        rendered_image_url: payload.image_data || "",
+        faces_detected: 1,
+        effects_applied: payload.preset_id && payload.preset_id !== "none" ? 1 : 0,
+        message: "AR preview dirender langsung pada Canvas browser.",
+      };
+    }
+    return request<ARRenderResponse>("/ar/preview", {
       method: "POST",
       body: JSON.stringify(payload),
-    }),
+    });
+  },
 
-  renderAr: (payload: {
+  renderAr: async (payload: {
     photo_id?: string;
     session_id?: string;
     image_path?: string;
@@ -178,11 +224,21 @@ export const photoboothApi = {
     filter_name?: string;
     seed?: number;
     inherit_color_grading?: boolean;
-  }) =>
-    request<ARRenderResponse>("/ar/render", {
+  }): Promise<ARRenderResponse> => {
+    if (isServerlessMode()) {
+      return {
+        success: true,
+        rendered_image_url: payload.image_data || "",
+        faces_detected: 1,
+        effects_applied: payload.preset_id && payload.preset_id !== "none" ? 1 : 0,
+        message: "AR render dijalankan pada Canvas browser.",
+      };
+    }
+    return request<ARRenderResponse>("/ar/render", {
       method: "POST",
       body: JSON.stringify(payload),
-    }),
+    });
+  },
 
   startSession: (payload: {
     customer_name?: string;
@@ -222,6 +278,8 @@ export const photoboothApi = {
     ar_preset_id?: string;
     custom_text?: string;
     selected_photo_ids?: string[];
+    processed_image_data?: string | null;
+    gif_data?: string | null;
   }) =>
     request<SessionDetail>("/image/process", {
       method: "POST",
@@ -262,7 +320,7 @@ export const photoboothApi = {
       created_at: string;
       paid_at?: string | null;
       provider?: string;
-    }>("/session/payment/qris", {
+    }>(isServerlessMode() ? "/payment/qris" : "/session/payment/qris", {
       method: "POST",
       body: JSON.stringify({ amount, package_name: packageName }),
     }),
@@ -280,7 +338,9 @@ export const photoboothApi = {
       created_at: string;
       paid_at?: string | null;
       provider?: string;
-    }>(`/session/payment/qris/${encodeURIComponent(transactionId)}`),
+    }>(
+      `${isServerlessMode() ? "/payment/qris" : "/session/payment/qris"}/${encodeURIComponent(transactionId)}`
+    ),
 
   confirmQrisPayment: (transactionId: string) =>
     request<{
@@ -289,13 +349,14 @@ export const photoboothApi = {
       amount: number;
       status: "PENDING" | "PAID" | "FAILED";
       paid_at?: string | null;
-    }>(`/session/payment/qris/${encodeURIComponent(transactionId)}/confirm`, {
-      method: "POST",
-    }),
+    }>(
+      `${isServerlessMode() ? "/payment/qris" : "/session/payment/qris"}/${encodeURIComponent(transactionId)}/confirm`,
+      { method: "POST" }
+    ),
 
   verifyVoucherCode: (code: string, validCodes?: string[]) =>
     request<{ valid: boolean; code: string; message: string }>(
-      "/session/payment/voucher",
+      isServerlessMode() ? "/payment/voucher" : "/session/payment/voucher",
       {
         method: "POST",
         body: JSON.stringify({ code, valid_codes: validCodes }),
@@ -369,11 +430,15 @@ export const photoboothApi = {
     wifi_ip?: string;
     wifi_port?: number;
     wifi_protocol?: "sony_http" | "ptpip";
-  }) =>
-    request<CameraStatus>("/camera/config", {
+  }) => {
+    if (isServerlessMode() && typeof window !== "undefined") {
+      return configureAgentCamera(payload);
+    }
+    return request<CameraStatus>("/camera/config", {
       method: "POST",
       body: JSON.stringify(payload),
-    }),
+    });
+  },
 
   login: (username: string, password: string) =>
     request<{
@@ -425,7 +490,7 @@ export const photoboothApi = {
       { method: "DELETE" }
     ),
 
-  previewFilter: (payload: {
+  previewFilter: async (payload: {
     filter_name?: string;
     brightness?: number;
     contrast?: number;
@@ -436,14 +501,22 @@ export const photoboothApi = {
     custom_params?: Record<string, number>;
     sample_image_base64?: string;
     image_data?: string;
-  }) =>
-    request<{ success: boolean; preview_data_url: string }>(
+  }) => {
+    if (isServerlessMode()) {
+      return {
+        success: true,
+        preview_data_url:
+          payload.image_data || payload.sample_image_base64 || "",
+      };
+    }
+    return request<{ success: boolean; preview_data_url: string }>(
       "/filters/preview",
       {
         method: "POST",
         body: JSON.stringify(payload),
       }
-    ),
+    );
+  },
 
   // Finance Settlement & Reports
   getSettlementRules: () =>

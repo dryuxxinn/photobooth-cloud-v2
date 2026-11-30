@@ -28,6 +28,12 @@ export interface PhotoItem {
   original_url?: string | null;
   thumbnail_url?: string | null;
   preview_url?: string | null;
+  storage_provider?: "google_drive" | "supabase" | string;
+  storage_file_id?: string | null;
+  storage_folder_id?: string | null;
+  photo_type?: "original" | "final" | "thumbnail" | "gif" | string;
+  upload_status?: "pending" | "uploading" | "completed" | "failed" | string;
+  file_size?: number | null;
   created_at: string;
   index: number;
 }
@@ -50,6 +56,8 @@ export interface SessionDetail {
   gif_path?: string | null;
   gif_url?: string | null;
   cloud_share_url?: string | null;
+  gallery_access_token?: string | null;
+  device_id?: string | null;
   started_at: string;
   completed_at?: string | null;
   error_message?: string | null;
